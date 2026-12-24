@@ -51,8 +51,9 @@ type Session struct {
 	rxSeq   uint64
 	rxQueue map[uint64]*frame.Frame
 
-	synNeeded     bool // first outgoing frame must carry SYN+Target
-	closeReq      bool // VirtualConn.Close() called; FIN must be sent on next drain
+	synNeeded     bool           // first outgoing frame must carry SYN+Target
+	resend        []*frame.Frame // frames of a batch that could not be sent, see RollbackDrain
+	closeReq      bool           // VirtualConn.Close() called; FIN must be sent on next drain
 	finSent       bool
 	finSentAt     time.Time // when finSent was set; used for orphan reaping
 	firstQueuedAt time.Time // timestamp of the oldest frame waiting to be sent
@@ -214,7 +215,7 @@ func (s *Session) CloseRx() {
 func (s *Session) HasPendingTx() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.synNeeded || len(s.txBuf) > 0 || (s.closeReq && !s.finSent)
+	return len(s.resend) > 0 || s.synNeeded || len(s.txBuf) > 0 || (s.closeReq && !s.finSent)
 }
 
 // HasPendingSYN reports whether the next drain will emit a SYN frame.
@@ -223,7 +224,7 @@ func (s *Session) HasPendingTx() bool {
 func (s *Session) HasPendingSYN() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.synNeeded
+	return s.synNeeded || len(s.resend) > 0 && s.resend[0].HasFlag(frame.FlagSYN)
 }
 
 // FirstQueuedAt returns the timestamp of the oldest frame waiting to be sent.
@@ -241,7 +242,7 @@ func (s *Session) FirstQueuedAt() time.Time {
 func (s *Session) IsDone() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.finSent && s.rxClosed {
+	if s.finSent && s.rxClosed && len(s.resend) == 0 {
 		return true
 	}
 	// Reap orphaned sessions: we sent our FIN but never received the peer's.
@@ -251,15 +252,11 @@ func (s *Session) IsDone() bool {
 	return false
 }
 
-// DrainSnapshot captures the pre-drain state of a session so the caller can
+// DrainSnapshot keeps the drained frames of a session so the caller can
 // roll back via RollbackDrain if the batch carrying the drained frames cannot
 // be transmitted. The snapshot is opaque to callers.
 type DrainSnapshot struct {
-	synNeeded     bool
-	txBuf         []byte
-	txSeq         uint64
-	finSent       bool
-	finSentAt     time.Time
+	frames        []*frame.Frame
 	firstQueuedAt time.Time
 }
 
@@ -295,25 +292,22 @@ func (s *Session) drainTx(maxPayload, maxFrames int, withSnapshot bool) ([]*fram
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var snap *DrainSnapshot
-	if withSnapshot {
-		snap = &DrainSnapshot{
-			synNeeded:     s.synNeeded,
-			txBuf:         s.txBuf,
-			txSeq:         s.txSeq,
-			finSent:       s.finSent,
-			finSentAt:     s.finSentAt,
-			firstQueuedAt: s.firstQueuedAt,
-		}
+	firstQueuedAt := s.firstQueuedAt
+	resend := s.resend
+	if maxFrames > 0 && len(resend) > maxFrames {
+		resend = resend[:maxFrames]
+	}
+	if s.resend = s.resend[len(resend):]; len(s.resend) == 0 {
+		s.resend = nil
 	}
 
-	if !s.synNeeded && len(s.txBuf) == 0 && !(s.closeReq && !s.finSent) {
+	if len(resend) == 0 && !s.synNeeded && len(s.txBuf) == 0 && !(s.closeReq && !s.finSent) {
 		return nil, nil
 	}
 
 	// Estimate capacity up front to avoid repeated slice growth under large
 	// uploads/downloads that split into many payload chunks.
-	estFrames := 0
+	estFrames := len(resend)
 	if s.synNeeded {
 		estFrames++
 	}
@@ -332,6 +326,7 @@ func (s *Session) drainTx(maxPayload, maxFrames int, withSnapshot bool) ([]*fram
 		estFrames = maxFrames
 	}
 	frames := make([]*frame.Frame, 0, estFrames)
+	frames = append(frames, resend...)
 
 	canAppend := func() bool {
 		return maxFrames <= 0 || len(frames) < maxFrames
@@ -399,49 +394,31 @@ func (s *Session) drainTx(maxPayload, maxFrames int, withSnapshot bool) ([]*fram
 	}
 
 	// If everything was drained, clear the queue timestamp.
-	if !s.synNeeded && len(s.txBuf) == 0 && !(s.closeReq && !s.finSent) {
+	if len(s.resend) == 0 && !s.synNeeded && len(s.txBuf) == 0 && !(s.closeReq && !s.finSent) {
 		s.firstQueuedAt = time.Time{}
 	}
 
 	s.txCond.Broadcast() // wake any backpressured writers
-	if len(frames) == 0 {
-		// No frames produced — caller has nothing to roll back.
-		snap = nil
+	if len(frames) == 0 || !withSnapshot {
+		return frames, nil // nothing to roll back
 	}
-	return frames, snap
+	return frames, &DrainSnapshot{frames: frames, firstQueuedAt: firstQueuedAt}
 }
 
-// RollbackDrain restores the session to the state captured in snap, undoing a
-// previous DrainTxLimitedTxn whose frames could not be transmitted. Any data
-// enqueued in the meantime is preserved (appended after the restored bytes).
-// Calling with a nil snapshot is a no-op.
+// RollbackDrain queues the frames of a previous DrainTxLimitedTxn, whose batch
+// could not be transmitted, to be sent again before anything newer. Calling
+// with a nil snapshot is a no-op.
+//
+// They are sent again exactly as they were: an error does not say whether the
+// server got the batch, and one that did drops what comes with a seq it knows.
+// Were the bytes put back in txBuf and cut into frames again, together with
+// bytes written since, those would be dropped with them.
 func (s *Session) RollbackDrain(snap *DrainSnapshot) {
 	if snap == nil {
 		return
 	}
 	s.mu.Lock()
-	// Merge: snapshot bytes (drained but unsent) first, then any new bytes
-	// queued during the in-flight window.
-	if len(snap.txBuf) > 0 {
-		if len(s.txBuf) == 0 {
-			s.txBuf = snap.txBuf
-		} else {
-			merged := make([]byte, 0, len(snap.txBuf)+len(s.txBuf))
-			merged = append(merged, snap.txBuf...)
-			merged = append(merged, s.txBuf...)
-			s.txBuf = merged
-		}
-	}
-	if snap.synNeeded {
-		s.synNeeded = true
-	}
-	// txSeq must reset so retransmitted frames carry the same seq numbers the
-	// server would have seen on the first (lost) attempt.
-	s.txSeq = snap.txSeq
-	if !snap.finSent {
-		s.finSent = false
-		s.finSentAt = time.Time{}
-	}
+	s.resend = append(snap.frames[:len(snap.frames):len(snap.frames)], s.resend...)
 	if !snap.firstQueuedAt.IsZero() {
 		if s.firstQueuedAt.IsZero() || snap.firstQueuedAt.Before(s.firstQueuedAt) {
 			s.firstQueuedAt = snap.firstQueuedAt
