@@ -6,17 +6,21 @@ package exit
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/kianmhz/GooseRelayVPN/internal/frame"
+	"github.com/kianmhz/GooseRelayVPN/internal/protocol"
 	"github.com/kianmhz/GooseRelayVPN/internal/session"
 	"golang.org/x/net/proxy"
 )
@@ -37,19 +41,24 @@ const (
 	// keep this comfortably below that.
 	LongPollWindow = 8 * time.Second
 
-	// MaxFramePayload caps the bytes per downstream frame (matches carrier).
-	// Raised from 128KB: single-seal means no per-frame crypto cost, so fewer
-	// larger frames are strictly better (less length-prefix overhead, fewer
-	// Unmarshal calls). Must match the value in internal/carrier/client.go.
-	MaxFramePayload = 256 * 1024
-
 	// upstreamReadBuf is the chunk size for reading from real net.Conn before
-	// pushing to session.EnqueueTx (which then chunks into frames).
-	upstreamReadBuf = 128 * 1024
+	// pushing to session.EnqueueTx (which then chunks into frames). Tied to
+	// protocol.MaxFramePayload so a single TCP read fills exactly one max-sized
+	// frame — halves the frames-per-MB count on bulk downloads, which cuts
+	// length-prefix and Unmarshal overhead on the receiving carrier.
+	upstreamReadBuf = protocol.MaxFramePayload
 
 	// coalesceWindow lets us gather a few more frames before responding, which
 	// improves throughput for video streams under higher RTT links.
 	coalesceWindow = 25 * time.Millisecond
+
+	// coalesceWindowBusy is used when many sessions are active concurrently:
+	// under high fan-out the next batch fills within a few ms, so 25ms of
+	// extra accumulation is pure tail latency. Only applied when a) the
+	// session count is above protocol.BusySessionThreshold and b) the current
+	// batch is not already large (>= protocol.MaxDrainFramesPerBatch/2) —
+	// large batches are bulk-dominant and benefit more from full coalesce.
+	coalesceWindowBusy = 10 * time.Millisecond
 
 	// coalesceMinFrames is the minimum number of frames in a drain before we
 	// bother waiting coalesceWindow. Batches at or below this threshold are
@@ -57,18 +66,23 @@ const (
 	// adding 25ms per hop compounds visibly across round-trips.
 	coalesceMinFrames = 4
 
-	// maxDrainFramesPerSession keeps one hot session from dominating an entire
-	// response batch when many interactive sessions are active concurrently.
-	maxDrainFramesPerSession = 8
+	// maxResponseBytesPreEncode bounds the total payload bytes packed into one
+	// HTTP response, before AES-GCM seal and base64. Apps Script's UrlFetchApp
+	// caps responses at 50MB; the carrier client caps reads at 32MB. Without a
+	// byte-level budget, a busy-mode batch (144 × 256KB = 36MB raw → ~48MB
+	// base64) can exceed both ceilings — the client logs "relay response too
+	// large; dropping batch" and the entire batch is silently lost (issue #22),
+	// which manifests as stalled downloads. 22MB raw → ~30MB on the wire after
+	// base64 inflation and crypto/header overhead, comfortably under the 32MB
+	// client cap with margin to absorb a final overshooting frame from the
+	// last drained session.
+	maxResponseBytesPreEncode = 22 * 1024 * 1024
 
-	// maxDrainFramesPerBatch bounds total frames emitted in one HTTP response so
-	// one poll does not become a very large base64 body under high concurrency.
-	maxDrainFramesPerBatch = 48
-
-	// Under high fan-out (mobile apps opening many parallel connections), allow
-	// a larger but still bounded batch to reduce queueing delay.
-	busySessionThreshold       = 24
-	maxDrainFramesPerBatchBusy = 144
+	// initialResponseBytesPreEncode caps the first downstream response for a
+	// newly-opened session. Apps Script buffers full HTTP responses, so keeping
+	// the first file-download/header burst small improves browser-visible start
+	// time without reducing later bulk throughput.
+	initialResponseBytesPreEncode = 512 * 1024
 
 	// dialFailureBackoff is how long we suppress repeated SYN dial attempts to a
 	// target after a structural network/DNS failure.
@@ -86,35 +100,79 @@ const (
 
 	// idleGCInterval is how often the cleanup loop scans for orphaned sessions.
 	idleGCInterval = 60 * time.Second
+
+	// maxRequestBodyBytes caps the encrypted/base64 POST body accepted by
+	// /tunnel. Keep this above the largest current client batch envelope while
+	// still rejecting accidental or hostile unbounded uploads before decoding.
+	maxRequestBodyBytes = 64 * 1024 * 1024
 )
+
+var errRequestTooLarge = errors.New("tunnel request too large")
+
+func readTunnelRequestBody(r io.Reader, contentLength int64, limit int) ([]byte, error) {
+	if contentLength > int64(limit) {
+		return nil, fmt.Errorf("%w (%d bytes > %d)", errRequestTooLarge, contentLength, limit)
+	}
+	if contentLength >= 0 {
+		body := make([]byte, int(contentLength))
+		if _, err := io.ReadFull(r, body); err != nil {
+			return nil, err
+		}
+		return body, nil
+	}
+	lr := &io.LimitedReader{R: r, N: int64(limit) + 1}
+	body, err := io.ReadAll(lr)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > limit {
+		return nil, fmt.Errorf("%w (%d bytes > %d)", errRequestTooLarge, len(body), limit)
+	}
+	return body, nil
+}
 
 // Config is the VPS server's configuration.
 type Config struct {
-	ListenAddr    string // "0.0.0.0:8443"
-	AESKeyHex     string // 64-char hex
-	DebugTiming   bool   // when true, log per-session dial breakdown and first-read latency
-	UpstreamProxy string // optional "host:port" of a local SOCKS5 proxy (e.g. WARP on 127.0.0.1:40000)
+	ListenAddr                    string // "0.0.0.0:8443"
+	AESKeyHex                     string // 64-char hex
+	DebugTiming                   bool   // when true, log per-session dial breakdown and first-read latency
+	UpstreamProxy                 string // optional "host:port" of a local SOCKS5 proxy (e.g. WARP on 127.0.0.1:40000)
+	InitialResponseBytesPreEncode int    // optional cap for first downstream response; <=0 uses default
+	Version                       string // build version string (exposed in /healthz and version probe)
 }
 
 // Server holds the per-process session state.
 type Server struct {
-	cfg          Config
-	aead         *frame.Crypto
-	dial         func(network, address string, timeout time.Duration) (net.Conn, error)
-	dns          *dnsCache
-	debugTiming  bool
+	cfg                           Config
+	aead                          *frame.Crypto
+	dial                          func(network, address string, timeout time.Duration) (net.Conn, error)
+	dns                           *dnsCache
+	debugTiming                   bool
+	version                       string
+	initialResponseBytesPreEncode int
 
-	mu           sync.Mutex
-	sessions     map[[frame.SessionIDLen]byte]*session.Session
-	txReady      map[[frame.SessionIDLen]byte]struct{} // sessions with pending TX frames
-	firstReply   map[[frame.SessionIDLen]byte]struct{} // sessions whose first downstream batch hasn't been sent yet
-	upstreams    map[[frame.SessionIDLen]byte]net.Conn // upstream conn per session, kept so GC can force-close
-	lastActivity map[[frame.SessionIDLen]byte]time.Time // last time the client sent a frame for this session
-	dialFail     map[string]time.Time
-	pendingRSTs  []*frame.Frame // RST frames to send back on the next response
+	mu            sync.Mutex
+	sessions      map[[frame.SessionIDLen]byte]*session.Session
+	sessionOwners map[[frame.SessionIDLen]byte][frame.ClientIDLen]byte // sessionID -> owning clientID
+	txReady       map[[frame.SessionIDLen]byte]struct{}                // sessions with pending TX frames
+	firstReply    map[[frame.SessionIDLen]byte]struct{}                // sessions whose first downstream batch hasn't been sent yet
+	upstreams     map[[frame.SessionIDLen]byte]net.Conn                // upstream conn per session, kept so GC can force-close
+	lastActivity  map[[frame.SessionIDLen]byte]time.Time               // last time the client sent a frame for this session
+	dialFail      map[string]time.Time
+	pendingRSTs   map[[frame.ClientIDLen]byte][]*frame.Frame // RSTs queued per requesting client
+	pendingCtrl   map[[frame.ClientIDLen]byte][]*frame.Frame // control responses queued per client
 
-	activity chan struct{} // buffered len 1; coalesces "session has new tx" signals
+	// activity is a per-client wake channel. handleTunnel waits on the
+	// channel for its own clientID; openSession's TX callback kicks the
+	// owning client's channel. This stops one client's traffic from
+	// repeatedly waking another client's idle long-poll, which would
+	// otherwise return empty and burn through HTTP requests.
+	activity map[[frame.ClientIDLen]byte]chan struct{}
 	stats    serverStats
+
+	// upstreamReadPool is a sync.Pool of upstreamReadBuf (256KiB) buffers
+	// reused across upstream pump goroutines.
+	upstreamReadPool sync.Pool
 }
 
 // serverStats holds atomic counters surfaced periodically by runStatsLoop.
@@ -139,20 +197,34 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	dialFn := dialFunc(cfg.UpstreamProxy)
-	return &Server{
-		cfg:          cfg,
-		aead:         aead,
-		dial:         dialFn,
-		dns:          newDNSCache(),
-		debugTiming:  cfg.DebugTiming,
-		sessions:     make(map[[frame.SessionIDLen]byte]*session.Session),
-		txReady:      make(map[[frame.SessionIDLen]byte]struct{}),
-		firstReply:   make(map[[frame.SessionIDLen]byte]struct{}),
-		upstreams:    make(map[[frame.SessionIDLen]byte]net.Conn),
-		lastActivity: make(map[[frame.SessionIDLen]byte]time.Time),
-		dialFail:     make(map[string]time.Time),
-		activity:     make(chan struct{}, 1),
-	}, nil
+	initialResponseCap := cfg.InitialResponseBytesPreEncode
+	if initialResponseCap <= 0 {
+		initialResponseCap = initialResponseBytesPreEncode
+	}
+	s := &Server{
+		cfg:                           cfg,
+		aead:                          aead,
+		dial:                          dialFn,
+		dns:                           newDNSCache(),
+		debugTiming:                   cfg.DebugTiming,
+		version:                       cfg.Version,
+		initialResponseBytesPreEncode: initialResponseCap,
+		sessions:                      make(map[[frame.SessionIDLen]byte]*session.Session),
+		sessionOwners:                 make(map[[frame.SessionIDLen]byte][frame.ClientIDLen]byte),
+		txReady:                       make(map[[frame.SessionIDLen]byte]struct{}),
+		firstReply:                    make(map[[frame.SessionIDLen]byte]struct{}),
+		upstreams:                     make(map[[frame.SessionIDLen]byte]net.Conn),
+		lastActivity:                  make(map[[frame.SessionIDLen]byte]time.Time),
+		dialFail:                      make(map[string]time.Time),
+		pendingRSTs:                   make(map[[frame.ClientIDLen]byte][]*frame.Frame),
+		pendingCtrl:                   make(map[[frame.ClientIDLen]byte][]*frame.Frame),
+		activity:                      make(map[[frame.ClientIDLen]byte]chan struct{}),
+	}
+	s.upstreamReadPool.New = func() interface{} {
+		buf := make([]byte, upstreamReadBuf)
+		return &buf
+	}
+	return s, nil
 }
 
 // dialFunc returns a dial function. When proxyAddr is non-empty it routes all
@@ -188,7 +260,18 @@ func (s *Server) ListenAndServe() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/tunnel", s.handleTunnel)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		payload, err := json.Marshal(map[string]interface{}{
+			"ok":       true,
+			"version":  s.version,
+			"protocol": protocol.ProtocolVersion,
+		})
+		if err != nil {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
 	})
 	httpSrv := &http.Server{
 		Addr:        s.cfg.ListenAddr,
@@ -215,14 +298,18 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.stats.requests.Add(1)
-	body, err := io.ReadAll(r.Body)
+	body, err := readTunnelRequestBody(r.Body, r.ContentLength, maxRequestBodyBytes)
 	if err != nil {
 		log.Printf("[exit] read body: %v", err)
-		w.WriteHeader(http.StatusBadRequest)
+		if errors.Is(err, errRequestTooLarge) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+		} else {
+			w.WriteHeader(http.StatusBadRequest)
+		}
 		return
 	}
 
-	rxFrames, err := frame.DecodeBatch(s.aead, body)
+	clientID, rxFrames, err := frame.DecodeBatch(s.aead, body)
 	if err != nil {
 		s.stats.decodeFailures.Add(1)
 		// Decode failure on the very first batch from a client almost always
@@ -241,35 +328,68 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		s.stats.bytesIn.Add(bytesIn)
 	}
 
+	// Process SYN frames in parallel — each routeIncoming on a SYN may dial
+	// upstream synchronously, and a single bad target (typo'd / stale DNS /
+	// unroutable IP) used to block every other SYN behind it for the full
+	// dial timeout. Non-SYN frames are still routed sequentially after the
+	// SYN goroutines finish so a DATA frame that lands in the same batch as
+	// its own SYN doesn't race the openSession registration.
+	var synWG sync.WaitGroup
 	for _, f := range rxFrames {
-		s.routeIncoming(f)
+		if f.HasFlag(frame.FlagSYN) {
+			synWG.Add(1)
+			go func(f *frame.Frame) {
+				defer synWG.Done()
+				s.routeIncoming(f, clientID)
+			}(f)
+		}
 	}
+	synWG.Wait()
+	for _, f := range rxFrames {
+		if !f.HasFlag(frame.FlagSYN) {
+			s.routeIncoming(f, clientID)
+		}
+	}
+
+	// Capture the per-client wake channel before entering the wait loop so a
+	// kick that fires between drainAll() returning empty and us blocking on
+	// the channel is not lost.
+	wakeCh := s.activityFor(clientID)
 
 	// Active batches use a shorter wait to avoid stalling unrelated sessions,
 	// while empty polls keep long-poll behavior for push responsiveness.
 	deadline := time.Now().Add(s.drainWindow(rxFrames))
 	for {
-		txFrames, urgent := s.drainAll()
+		txFrames, urgent := s.drainAll(clientID, maxResponseBytesPreEncode)
 		if len(txFrames) > 0 {
+			// Track running payload bytes so the coalesce loop respects the
+			// same response-size budget across multiple drainAll calls.
+			var totalBytes int
+			for _, f := range txFrames {
+				totalBytes += len(f.Payload)
+			}
 			// Coalesce bursts into one response to reduce per-request overhead,
 			// but only when the batch is large enough to be bulk/video traffic.
 			// Small batches (≤ coalesceMinFrames) are interactive; adding a
 			// 25ms wait there compounds latency across every TLS round-trip.
 			// Urgent batches (RSTs, first downstream after SYN) skip coalesce
 			// unconditionally so connection setup is not delayed.
-			if !urgent && len(txFrames) > coalesceMinFrames {
-				coalesceDeadline := time.Now().Add(coalesceWindow)
+			if !urgent && len(txFrames) > coalesceMinFrames && totalBytes < maxResponseBytesPreEncode {
+				coalesceDeadline := time.Now().Add(s.coalesceDuration(len(txFrames)))
 			coalesceLoop:
 				for {
-					if time.Now().After(coalesceDeadline) {
+					if time.Now().After(coalesceDeadline) || totalBytes >= maxResponseBytesPreEncode {
 						break coalesceLoop
 					}
 					remainingCoalesce := time.Until(coalesceDeadline)
 					select {
 					case <-r.Context().Done():
 						return
-					case <-s.activity:
-						more, _ := s.drainAll()
+					case <-wakeCh:
+						more, _ := s.drainAll(clientID, maxResponseBytesPreEncode-totalBytes)
+						for _, f := range more {
+							totalBytes += len(f.Payload)
+						}
 						txFrames = append(txFrames, more...)
 					case <-time.After(remainingCoalesce):
 						break coalesceLoop
@@ -277,7 +397,7 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
-			respBody, err := frame.EncodeBatch(s.aead, txFrames)
+			respBody, err := frame.EncodeBatch(s.aead, clientID, txFrames)
 			if err != nil {
 				log.Printf("[exit] encode response: %v", err)
 				w.WriteHeader(http.StatusInternalServerError)
@@ -297,7 +417,7 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			// Empty response (still a valid base64-encoded zero-frame batch).
-			respBody, _ := frame.EncodeBatch(s.aead, nil)
+			respBody, _ := frame.EncodeBatch(s.aead, clientID, nil)
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = w.Write(respBody)
 			return
@@ -305,7 +425,7 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.activity:
+		case <-wakeCh:
 			// loop and drain
 		case <-time.After(remaining):
 			// loop one more time, then exit on next iteration
@@ -314,43 +434,74 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) drainWindow(rxFrames []*frame.Frame) time.Duration {
-	for _, f := range rxFrames {
-		if f.HasFlag(frame.FlagSYN) || len(f.Payload) > 0 {
-			return ActiveDrainWindow
-		}
+	// Any non-empty client batch was a directed action (SYN, data, FIN, RST):
+	// the worker that posted it is blocked waiting for our response and has
+	// nothing else to do until we return. Use the short ActiveDrainWindow so
+	// these workers come back into the pool quickly and back-to-back
+	// connection setup/teardown cycles aren't gated on LongPollWindow (8s).
+	// Only truly empty polls (idle long-polls) keep the long window so the
+	// server can push downstream data without forcing constant repolling.
+	if len(rxFrames) > 0 {
+		return ActiveDrainWindow
 	}
 	return LongPollWindow
 }
 
+// coalesceDuration picks the coalesce window for the current drain. Under
+// high session fan-out we shrink the window: the next batch fills within
+// a few ms anyway, and 25ms of extra accumulation per response just adds
+// tail latency. Large batches (already half-full or more) keep the full
+// 25ms because they are bulk-dominant and benefit from extra throughput.
+func (s *Server) coalesceDuration(currentFrames int) time.Duration {
+	s.mu.Lock()
+	sessionCount := len(s.sessions)
+	s.mu.Unlock()
+	if sessionCount >= protocol.BusySessionThreshold && currentFrames < protocol.MaxDrainFramesPerBatch/2 {
+		return coalesceWindowBusy
+	}
+	return coalesceWindow
+}
+
 // routeIncoming routes one incoming frame to its session, creating the session
-// (and dialing upstream) if this is a SYN.
-func (s *Server) routeIncoming(f *frame.Frame) {
+// (and dialing upstream) if this is a SYN. owner is the clientID of the
+// requesting client; non-SYN frames for an existing session are rejected when
+// they come from a different client (collision or spoof).
+func (s *Server) routeIncoming(f *frame.Frame, owner [frame.ClientIDLen]byte) {
 	s.mu.Lock()
 	sess, exists := s.sessions[f.SessionID]
+	existingOwner, hasOwner := s.sessionOwners[f.SessionID]
 	s.mu.Unlock()
+
+	if exists && hasOwner && existingOwner != owner {
+		// Different client claiming an active session ID — astronomically
+		// unlikely with random 16-byte IDs, but possible if a client reused an
+		// ID from a previous process. Reject to keep clients isolated.
+		log.Printf("[exit] cross-client session collision on %x; sending RST to %x",
+			f.SessionID[:4], owner[:4])
+		s.queueRST(owner, f.SessionID)
+		s.stats.rstSent.Add(1)
+		return
+	}
 
 	if !exists {
 		if !f.HasFlag(frame.FlagSYN) {
+			if protocol.IsProbePayload(f.Payload) {
+				s.queueVersionResponse(owner, f.SessionID)
+				return
+			}
 			log.Printf("[exit] frame for unknown session (no SYN), sending RST")
-			rst := &frame.Frame{SessionID: f.SessionID, Flags: frame.FlagRST}
-			s.mu.Lock()
-			s.pendingRSTs = append(s.pendingRSTs, rst)
-			s.mu.Unlock()
+			s.queueRST(owner, f.SessionID)
 			s.stats.rstSent.Add(1)
-			s.kick()
 			return
 		}
 		if s.isDialSuppressed(f.Target) {
-			rst := &frame.Frame{SessionID: f.SessionID, Flags: frame.FlagRST}
-			s.mu.Lock()
-			s.pendingRSTs = append(s.pendingRSTs, rst)
-			s.mu.Unlock()
+			log.Printf("[exit] dial suppressed for %s (recent failure backoff); sending RST", f.Target)
+			s.queueRST(owner, f.SessionID)
 			s.stats.rstSent.Add(1)
-			s.kick()
 			return
 		}
 		var err error
-		sess, err = s.openSession(f.SessionID, f.Target)
+		sess, err = s.openSession(f.SessionID, f.Target, owner)
 		if err != nil {
 			s.recordDialFailure(f.Target, err)
 			s.stats.dialsFail.Add(1)
@@ -370,9 +521,33 @@ func (s *Server) routeIncoming(f *frame.Frame) {
 	s.mu.Unlock()
 }
 
+// queueRST enqueues a RST frame for the given session to be delivered to
+// owner on its next poll. Also wakes that client's long-poll so the RST is
+// flushed immediately rather than after the long-poll deadline.
+func (s *Server) queueRST(owner [frame.ClientIDLen]byte, sessionID [frame.SessionIDLen]byte) {
+	rst := &frame.Frame{SessionID: sessionID, Flags: frame.FlagRST}
+	s.mu.Lock()
+	s.pendingRSTs[owner] = append(s.pendingRSTs[owner], rst)
+	s.mu.Unlock()
+	s.kick(owner)
+}
+
+func (s *Server) queueVersionResponse(owner [frame.ClientIDLen]byte, sessionID [frame.SessionIDLen]byte) {
+	payload, err := protocol.EncodeVersionInfo(s.version, protocol.MaxFramePayload, []string{"zstd", "raw_base64"})
+	if err != nil {
+		payload = []byte("{\"ok\":false}")
+	}
+	rst := &frame.Frame{SessionID: sessionID, Flags: frame.FlagRST, Payload: payload}
+	s.mu.Lock()
+	s.pendingCtrl[owner] = append(s.pendingCtrl[owner], rst)
+	s.mu.Unlock()
+	s.kick(owner)
+}
+
 // openSession dials the upstream target, creates a Session for the given ID,
-// registers it, and spawns the bidirectional pump goroutines.
-func (s *Server) openSession(id [frame.SessionIDLen]byte, target string) (*session.Session, error) {
+// registers it under the given owner, and spawns the bidirectional pump
+// goroutines.
+func (s *Server) openSession(id [frame.SessionIDLen]byte, target string, owner [frame.ClientIDLen]byte) (*session.Session, error) {
 	var upstream net.Conn
 	var res *dialResult
 	if s.cfg.UpstreamProxy != "" {
@@ -412,23 +587,31 @@ func (s *Server) openSession(id [frame.SessionIDLen]byte, target string) (*sessi
 		s.mu.Lock()
 		s.txReady[id] = struct{}{}
 		s.mu.Unlock()
-		s.kick()
+		s.kick(owner)
 	}
 
 	s.mu.Lock()
 	s.sessions[id] = sess
+	s.sessionOwners[id] = owner
 	s.upstreams[id] = upstream
 	s.firstReply[id] = struct{}{}
 	s.lastActivity[id] = time.Now()
 	s.mu.Unlock()
 	s.stats.sessionsOpen.Add(1)
 
-	log.Printf("[exit] new session %x -> %s", id[:4], target)
+	log.Printf("[exit] new session %x owner=%x -> %s", id[:4], owner[:4], target)
 
 	// Upstream → session.EnqueueTx (downstream direction).
 	go func() {
 		defer upstream.Close()
-		buf := make([]byte, upstreamReadBuf)
+		bufP := s.upstreamReadPool.Get().(*[]byte)
+		buf := *bufP
+		defer func() {
+			// Zero the pointer so we don't accidentally hold a reference;
+			// the pool returns the slice header so future Reads get a fresh
+			// buffer view but back the same allocation.
+			s.upstreamReadPool.Put(bufP)
+		}()
 		firstRead := true
 		for {
 			n, err := upstream.Read(buf)
@@ -447,6 +630,13 @@ func (s *Server) openSession(id [frame.SessionIDLen]byte, target string) (*sessi
 					log.Printf("[exit] upstream read %x: %v", id[:4], err)
 				}
 				sess.RequestClose()
+				// Stop the session so rxLoop exits and its defer closes RxChan,
+				// which unblocks the write goroutine below and lets both pump
+				// goroutines exit cleanly. Using Stop() here (rather than
+				// CloseRx() directly) avoids racing with an in-flight deliverRx
+				// that has released the session mutex but not yet sent on
+				// RxChan — closing RxChan out from under it would panic.
+				sess.Stop()
 				return
 			}
 		}
@@ -467,28 +657,61 @@ func (s *Server) openSession(id [frame.SessionIDLen]byte, target string) (*sessi
 	return sess, nil
 }
 
-// drainAll returns all currently-buffered TX frames plus an `urgent` flag
-// signalling that at least one drained session is delivering its first
-// downstream batch (e.g. TLS server hello after SYN). The caller skips the
-// normal coalesce wait when urgent is set so connection setup isn't delayed
-// by 25 ms on every new TLS handshake.
-func (s *Server) drainAll() ([]*frame.Frame, bool) {
+// drainAll returns all currently-buffered TX frames belonging to owner, plus
+// an `urgent` flag signalling that at least one drained session is delivering
+// its first downstream batch (e.g. TLS server hello after SYN). The caller
+// skips the normal coalesce wait when urgent is set so connection setup isn't
+// delayed by 25 ms on every new TLS handshake.
+//
+// Filtering by owner is what keeps multiple clients on the same server
+// isolated: without it, whichever client's HTTP request reaches drainAll
+// first would receive every other client's downstream frames and silently
+// drop them, breaking every TLS stream in flight.
+func (s *Server) drainAll(owner [frame.ClientIDLen]byte, byteBudget int) ([]*frame.Frame, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []*frame.Frame
 	var urgent bool
-	if len(s.pendingRSTs) > 0 {
-		out = append(out, s.pendingRSTs...)
-		s.pendingRSTs = s.pendingRSTs[:0]
+	if ctrl := s.pendingCtrl[owner]; len(ctrl) > 0 {
+		out = append(out, ctrl...)
+		delete(s.pendingCtrl, owner)
+		urgent = true
+	}
+	if rsts := s.pendingRSTs[owner]; len(rsts) > 0 {
+		out = append(out, rsts...)
+		delete(s.pendingRSTs, owner)
 		urgent = true // RSTs are always urgent — client should know immediately
 	}
-	batchCap := maxDrainFramesPerBatch
-	if len(s.sessions) >= busySessionThreshold {
-		batchCap = maxDrainFramesPerBatchBusy
+	batchCap := protocol.MaxDrainFramesPerBatch
+	if len(s.sessions) >= protocol.BusySessionThreshold {
+		batchCap = protocol.MaxDrainFramesPerBatchBusy
 	}
 	remaining := batchCap
+	remainingBytes := byteBudget
+
+	// Snapshot and sort active sessions by queue age to ensure fairness.
+	type sessionRef struct {
+		id       [frame.SessionIDLen]byte
+		queuedAt time.Time
+	}
+	refs := make([]sessionRef, 0, len(s.txReady))
 	for id := range s.txReady {
-		if remaining <= 0 {
+		if sess, ok := s.sessions[id]; ok {
+			if s.sessionOwners[id] != owner {
+				continue
+			}
+			refs = append(refs, sessionRef{id: id, queuedAt: sess.FirstQueuedAt()})
+		} else {
+			delete(s.txReady, id)
+		}
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		return refs[i].queuedAt.Before(refs[j].queuedAt)
+	})
+
+	for _, r := range refs {
+		id := r.id
+		if remaining <= 0 || remainingBytes <= 0 {
 			break
 		}
 		sess, ok := s.sessions[id]
@@ -496,16 +719,40 @@ func (s *Server) drainAll() ([]*frame.Frame, bool) {
 			delete(s.txReady, id)
 			continue
 		}
-		perSessionCap := maxDrainFramesPerSession
+		perSessionCap := protocol.MaxDrainFramesPerSession
 		if remaining < perSessionCap {
 			perSessionCap = remaining
 		}
-		frames := sess.DrainTxLimited(MaxFramePayload, perSessionCap)
-		delete(s.txReady, id) // OnTx re-adds if more data arrives
+		maxPayload := protocol.MaxFramePayload
+		if _, isFirst := s.firstReply[id]; isFirst && perSessionCap > 0 {
+			firstPayload := (s.initialResponseBytesPreEncode + perSessionCap - 1) / perSessionCap
+			if firstPayload > 0 && firstPayload < maxPayload {
+				maxPayload = firstPayload
+			}
+		}
+		frames := sess.DrainTxLimited(maxPayload, perSessionCap)
+		// Only clear from txReady when fully drained. A partial drain (cap
+		// hit before all data + a trailing FIN could be emitted) needs to
+		// stay queued, otherwise the session is stranded with no path back
+		// into drainAll — OnTx only fires on new EnqueueTx/RequestClose, not
+		// on leftover bytes — and the FIN never reaches the client until the
+		// 10-minute idle GC reaps it. That's why ~270 closed sessions linger
+		// in s.sessions as zombies under sustained load.
+		if !sess.HasPendingTx() {
+			delete(s.txReady, id)
+		}
 		if len(frames) > 0 {
 			if _, isFirst := s.firstReply[id]; isFirst {
 				urgent = true
 				delete(s.firstReply, id)
+			}
+			// Outbound traffic also counts as session liveness; without this
+			// a long pure-download session (large file, video stream) with no
+			// client→server frames would be force-closed by the idle GC after
+			// idleSessionTimeout even though it is actively delivering data.
+			s.lastActivity[id] = time.Now()
+			for _, f := range frames {
+				remainingBytes -= len(f.Payload)
 			}
 		}
 		out = append(out, frames...)
@@ -521,11 +768,23 @@ func (s *Server) gcDoneSessions() {
 		if sess.IsDone() {
 			sess.Stop()
 			delete(s.sessions, id)
+			delete(s.sessionOwners, id)
 			delete(s.txReady, id)
 			delete(s.firstReply, id)
 			delete(s.upstreams, id)
 			delete(s.lastActivity, id)
 			s.stats.sessionsClose.Add(1)
+		}
+	}
+	// Clean up activity channels for clients that have no active sessions.
+	// Prevents unbounded map growth when clients connect/disconnect repeatedly.
+	activeOwners := make(map[[frame.ClientIDLen]byte]struct{}, len(s.sessions))
+	for _, owner := range s.sessionOwners {
+		activeOwners[owner] = struct{}{}
+	}
+	for owner := range s.activity {
+		if _, stillActive := activeOwners[owner]; !stillActive {
+			delete(s.activity, owner)
 		}
 	}
 }
@@ -566,6 +825,7 @@ func (s *Server) gcIdleSessions() {
 			idleFor:  time.Since(last),
 		})
 		delete(s.sessions, id)
+		delete(s.sessionOwners, id)
 		delete(s.txReady, id)
 		delete(s.firstReply, id)
 		delete(s.upstreams, id)
@@ -605,11 +865,30 @@ func (s *Server) runIdleGCLoop(ctx context.Context) {
 	}
 }
 
-func (s *Server) kick() {
+// kick wakes the long-poll handler currently serving owner so it drains
+// pending TX frames immediately. A non-blocking send keeps repeated kicks
+// from blocking the upstream-read goroutine when the owner is not currently
+// polling — the buffered len-1 channel collapses bursts into a single wake.
+func (s *Server) kick(owner [frame.ClientIDLen]byte) {
+	ch := s.activityFor(owner)
 	select {
-	case s.activity <- struct{}{}:
+	case ch <- struct{}{}:
 	default:
 	}
+}
+
+// activityFor returns owner's wake channel, lazily allocating it on first
+// use. Channels are kept for the life of the server; with a small number of
+// distinct clients per server this is fine.
+func (s *Server) activityFor(owner [frame.ClientIDLen]byte) chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ch, ok := s.activity[owner]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		s.activity[owner] = ch
+	}
+	return ch
 }
 
 func (s *Server) isDialSuppressed(target string) bool {

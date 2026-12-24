@@ -19,6 +19,8 @@ import (
 	"github.com/kianmhz/GooseRelayVPN/internal/socks"
 )
 
+var version = "dev"
+
 type clientLogWriter struct {
 	out      io.Writer
 	useColor bool
@@ -75,23 +77,6 @@ func setupClientLogging() {
 	log.SetOutput(&clientLogWriter{out: os.Stdout, useColor: useColor})
 }
 
-func shortScriptKey(scriptURL string) string {
-	parts := strings.Split(strings.Trim(scriptURL, "/"), "/")
-	for i := 0; i < len(parts)-1; i++ {
-		if parts[i] == "s" {
-			id := parts[i+1]
-			if len(id) > 14 {
-				return id[:6] + "..." + id[len(id)-6:]
-			}
-			return id
-		}
-	}
-	if len(parts) >= 3 {
-		return parts[2]
-	}
-	return scriptURL
-}
-
 func summarizeScriptURLs(scriptURLs []string) string {
 	if len(scriptURLs) == 0 {
 		return "(none)"
@@ -102,7 +87,7 @@ func summarizeScriptURLs(scriptURLs []string) string {
 	}
 	parts := make([]string, 0, maxShown)
 	for i := 0; i < maxShown; i++ {
-		parts = append(parts, shortScriptKey(scriptURLs[i]))
+		parts = append(parts, carrier.ShortScriptKey(scriptURLs[i]))
 	}
 	if len(scriptURLs) > maxShown {
 		parts = append(parts, fmt.Sprintf("+%d more", len(scriptURLs)-maxShown))
@@ -110,11 +95,47 @@ func summarizeScriptURLs(scriptURLs []string) string {
 	return strings.Join(parts, ", ")
 }
 
-func main() {
-	setupClientLogging()
+const gooseBanner = `
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣠⣤⣄⡀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢠⣿⣿⣏⣹⣿⠄⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⣿⣿⣿⠿⠋⢠⣷⣦⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⣿⣿⡇⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⣿⣿⣧⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣆⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⣿⣿⣿⣿⡆⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣤⣶⣿⣿⣿⠛⣿⣿⣿⣧⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣠⣾⣿⣿⣿⣿⣿⣿⡇⢸⣿⣿⣿⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⣠⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⠇⢸⣿⣿⡿⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⢀⣠⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠿⠋⣠⣿⣿⣿⠇⠀⠀⠀⠀⠀⠀
+⠀⠀⠰⢾⣿⣿⣿⡟⠿⠿⣿⣿⠿⠿⠛⠋⣁⣴⣾⣿⣿⠿⠋⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠉⠛⠻⠷⣶⣤⣤⣤⣤⣶⣾⣿⡿⠿⠛⠉⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣠⢀⣶⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⠛⠛⠛⠛⠛⠂⠀⠀⠀⠀
+`
 
+func main() {
 	configPath := flag.String("config", "client_config.json", "path to client config JSON")
+	showVersion := flag.Bool("version", false, "show version and exit")
+	dumpDiag := flag.Bool("dump-diag", false, "write a redacted diagnostics zip and exit")
+	diagOutput := flag.String("diag-output", "", "path for --dump-diag output (default: goose-diagnostics-YYYYMMDD-HHMMSS.zip)")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
+	if *dumpDiag {
+		out, err := writeDiagnosticsZip(*diagOutput, *configPath, version)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "diagnostics failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("diagnostics written to %s\n", out)
+		return
+	}
+
+	fmt.Print(gooseBanner)
+	setupClientLogging()
 
 	cfg, err := config.LoadClient(*configPath)
 	if err != nil {
@@ -137,11 +158,18 @@ func main() {
 	if cfg.DebugTiming {
 		log.Printf("[client] debug_timing enabled — per-session TTFB and per-poll RTT will be logged")
 	}
-
+	if cfg.CoalesceStepMs > 0 {
+		log.Printf("[client] uplink coalescing: step=%dms (internal safety cap %dms; bursts of TX collapse into a single poll)", cfg.CoalesceStepMs, cfg.CoalesceMaxMs)
+	}
 	carr, err := carrier.New(carrier.Config{
-		ScriptURLs:  cfg.ScriptURLs,
-		AESKeyHex:   cfg.AESKeyHex,
-		DebugTiming: cfg.DebugTiming,
+		ScriptURLs:         cfg.ScriptURLs,
+		ScriptAccounts:     cfg.ScriptAccounts,
+		AESKeyHex:          cfg.AESKeyHex,
+		DebugTiming:        cfg.DebugTiming,
+		ClientVersion:      version,
+		CoalesceStep:       time.Duration(cfg.CoalesceStepMs) * time.Millisecond,
+		CoalesceMax:        time.Duration(cfg.CoalesceMaxMs) * time.Millisecond,
+		IdleSlotsPerBucket: cfg.IdleSlotsPerBucket,
 		Fronting: carrier.FrontingConfig{
 			GoogleIP: cfg.GoogleIP,
 			SNIHosts: cfg.SNIHosts,
@@ -181,7 +209,10 @@ func main() {
 
 	go func() {
 		log.Printf("[client] ready: local SOCKS5 is listening on %s", cfg.ListenAddr)
-		if err := socks.Serve(ctx, cfg.ListenAddr, factory); err != nil {
+		if cfg.SocksUser != "" {
+			log.Printf("[client] SOCKS5 auth enabled (RFC 1929 username/password required)")
+		}
+		if err := socks.Serve(ctx, cfg.ListenAddr, cfg.SocksUser, cfg.SocksPass, cfg.DebugTiming, factory); err != nil {
 			log.Fatalf("socks: %v", err)
 		}
 	}()

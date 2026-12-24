@@ -107,6 +107,37 @@ func TestFrameRoundTrip_ACK(t *testing.T) {
 	}
 }
 
+func TestAppendMarshalMatchesMarshalAndReusesDestination(t *testing.T) {
+	in := &Frame{
+		SessionID: sid(0x33),
+		Seq:       123,
+		Flags:     FlagSYN,
+		Target:    "example.org:443",
+		Payload:   []byte("payload"),
+	}
+	prefix := []byte("prefix:")
+	dst := make([]byte, len(prefix), 128)
+	copy(dst, prefix)
+
+	got, err := in.AppendMarshal(dst)
+	if err != nil {
+		t.Fatalf("append marshal: %v", err)
+	}
+	wantFrame, err := in.Marshal()
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !bytes.Equal(got[:len(prefix)], prefix) {
+		t.Fatalf("prefix changed: %q", got[:len(prefix)])
+	}
+	if !bytes.Equal(got[len(prefix):], wantFrame) {
+		t.Fatalf("appended frame mismatch")
+	}
+	if cap(got) != cap(dst) {
+		t.Fatalf("AppendMarshal allocated despite sufficient destination capacity")
+	}
+}
+
 func TestUnmarshal_ShortHeader(t *testing.T) {
 	if _, _, err := Unmarshal([]byte{1, 2, 3}); err == nil {
 		t.Fatal("expected error on short header")
@@ -117,5 +148,52 @@ func TestUnmarshal_TargetTooLongRejectedAtMarshal(t *testing.T) {
 	in := &Frame{SessionID: sid(1), Target: string(make([]byte, 256))}
 	if _, err := in.Marshal(); err == nil {
 		t.Fatal("expected error on oversized target")
+	}
+}
+
+func benchMarshalBatch(b *testing.B, n int) []*Frame {
+	b.Helper()
+	pl := bytes.Repeat([]byte{'p'}, 4*1024)
+	out := make([]*Frame, n)
+	for i := range out {
+		out[i] = &Frame{SessionID: sid(byte(i)), Seq: uint64(i), Payload: pl}
+	}
+	return out
+}
+
+func BenchmarkEncodeBatch_64Frames(b *testing.B) {
+	c, err := NewCryptoFromHexKey(testKeyHex)
+	if err != nil {
+		b.Fatalf("crypto: %v", err)
+	}
+	in := benchMarshalBatch(b, 64)
+	var benchClient [ClientIDLen]byte
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := EncodeBatch(c, benchClient, in); err != nil {
+			b.Fatalf("encode: %v", err)
+		}
+	}
+}
+
+func BenchmarkDecodeBatch_64Frames(b *testing.B) {
+	c, err := NewCryptoFromHexKey(testKeyHex)
+	if err != nil {
+		b.Fatalf("crypto: %v", err)
+	}
+	in := benchMarshalBatch(b, 64)
+	var benchClient [ClientIDLen]byte
+	body, err := EncodeBatch(c, benchClient, in)
+	if err != nil {
+		b.Fatalf("encode: %v", err)
+	}
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := DecodeBatch(c, body); err != nil {
+			b.Fatalf("decode: %v", err)
+		}
 	}
 }
