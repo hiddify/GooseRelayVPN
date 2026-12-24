@@ -54,15 +54,12 @@ func (c *Client) Diagnose(ctx context.Context) error {
 	trimmed := bytes.TrimSpace(getBody)
 	var stats scriptStatsResponse
 	if len(trimmed) > 0 && trimmed[0] == '{' && json.Unmarshal(trimmed, &stats) == nil && stats.OK {
-		if stats.Version == 0 || stats.Protocol == 0 {
-			return fmt.Errorf("apps script deployment %s is outdated (missing version info).\n  Fix: redeploy apps_script/Code.gs and update script_keys", ShortScriptKey(scriptURL))
-		}
-		if stats.Protocol != protocol.ProtocolVersion {
+		// An old Code.gs has no version, or answers the plain text below: it
+		// forwards the body unread like the new one, so it works.
+		if stats.Protocol != 0 && stats.Protocol != protocol.ProtocolVersion {
 			return fmt.Errorf("apps script protocol mismatch: script=%d client=%d.\n  Fix: redeploy apps_script/Code.gs", stats.Protocol, protocol.ProtocolVersion)
 		}
-	} else if bytes.Contains(getBody, []byte("GooseRelay")) {
-		return fmt.Errorf("apps script deployment %s is outdated (legacy text response).\n  Fix: redeploy apps_script/Code.gs and update script_keys", ShortScriptKey(scriptURL))
-	} else {
+	} else if !bytes.Contains(getBody, []byte("GooseRelay")) {
 		return fmt.Errorf("unexpected response from apps script %s (HTTP %d): %s", ShortScriptKey(scriptURL), getResp.StatusCode, snippet(getBody))
 	}
 
@@ -81,46 +78,77 @@ func (c *Client) Diagnose(ctx context.Context) error {
 		Flags:     frame.FlagACK,
 		Payload:   probePayload,
 	}
-	body, err := frame.EncodeBatch(c.aead, c.clientID, []*frame.Frame{probeFrame})
+	// A server refuses a batch in a format it does not know the same way as one
+	// with the wrong key, so try the older formats before blaming the key.
+	for _, format := range frame.WireFormats {
+		var refused bool
+		refused, err = c.probeServer(ctx, scriptURL, format, probeFrame)
+		if err == nil {
+			c.SetWireFormat(format)
+			return nil
+		}
+		if !refused || ctx.Err() != nil {
+			return err
+		}
+	}
+	return err
+}
+
+// WireFormat is the batch format the client sends and reads.
+func (c *Client) WireFormat() frame.WireFormat {
+	return frame.WireFormat(c.wireFormat.Load())
+}
+
+// SetWireFormat sets the batch format, found by the Diagnose of another client
+// of the same server. Diagnose sets it by itself.
+func (c *Client) SetWireFormat(format frame.WireFormat) {
+	c.wireFormat.Store(uint32(format))
+}
+
+// probeServer sends the probe in one format. refused means that the server
+// answered but could not read the probe, or this client its answer.
+func (c *Client) probeServer(ctx context.Context, scriptURL string, format frame.WireFormat, probeFrame *frame.Frame) (refused bool, err error) {
+	body, err := frame.EncodeBatchAs(format, c.aead, c.clientID, []*frame.Frame{probeFrame})
 	if err != nil {
-		return fmt.Errorf("internal: cannot encode probe batch: %w", err)
+		return false, fmt.Errorf("internal: cannot encode probe batch: %w", err)
 	}
 	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, scriptURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("building POST request: %w", err)
+		return false, fmt.Errorf("building POST request: %w", err)
 	}
 	postReq.Header.Set("Content-Type", "text/plain")
 	postResp, err := c.pickHTTPClient().Do(postReq)
 	if err != nil {
-		return fmt.Errorf("probe POST failed: %w", err)
+		return false, fmt.Errorf("probe POST failed: %w", err)
 	}
 	respBody, _ := io.ReadAll(io.LimitReader(postResp.Body, 64*1024))
 	_ = postResp.Body.Close()
 
+	if serverRefusedBatch(postResp.StatusCode, respBody) {
+		return true, fmt.Errorf("vps server rejected our probe (no answer to an encrypted batch).\n  Most likely cause: AES key mismatch. The tunnel_key in client_config.json must be byte-identical to the one in server_config.json on the VPS")
+	}
 	switch postResp.StatusCode {
 	case http.StatusOK:
 		// Continue to body check below.
-	case http.StatusNoContent:
-		return fmt.Errorf("vps server rejected our probe (HTTP 204).\n  Most likely cause: AES key mismatch. The tunnel_key in client_config.json must be byte-identical to the one in server_config.json on the VPS")
 	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		if bytes.Contains(bytes.ToLower(respBody), []byte("<html")) {
-			return fmt.Errorf("vps unreachable from apps script (HTTP %d, HTML error page).\n  Fix: confirm VPS_URL in Code.gs points to your VPS, that goose-server is running, and that the port is reachable from Google (try: curl http://YOUR.VPS.IP:8443/healthz from a different network)", postResp.StatusCode)
+			return false, fmt.Errorf("vps unreachable from apps script (HTTP %d, HTML error page).\n  Fix: confirm VPS_URL in Code.gs points to your VPS, that goose-server is running, and that the port is reachable from Google (try: curl http://YOUR.VPS.IP:8443/healthz from a different network)", postResp.StatusCode)
 		}
-		return fmt.Errorf("http %d from apps script — vps may be unreachable: %s", postResp.StatusCode, snippet(respBody))
+		return false, fmt.Errorf("http %d from apps script — vps may be unreachable: %s", postResp.StatusCode, snippet(respBody))
 	default:
-		return fmt.Errorf("unexpected HTTP %d during probe: %s", postResp.StatusCode, snippet(respBody))
+		return false, fmt.Errorf("unexpected HTTP %d during probe: %s", postResp.StatusCode, snippet(respBody))
 	}
 
 	if isLikelyNonBatchRelayPayload(respBody) {
 		reason, _ := classifyRelayErrorBody(respBody)
 		if reason != "" {
-			return fmt.Errorf("relay returned a non-batch response: %s", reason)
+			return false, fmt.Errorf("relay returned a non-batch response: %s", reason)
 		}
-		return fmt.Errorf("relay returned a non-batch response.\n  The apps script deployment may be misconfigured or hitting a quota error: %s", snippet(respBody))
+		return false, fmt.Errorf("relay returned a non-batch response.\n  The apps script deployment may be misconfigured or hitting a quota error: %s", snippet(respBody))
 	}
-	_, rxFrames, err := frame.DecodeBatch(c.aead, respBody)
+	rxFrames, err := frame.DecodeBatchAs(format, c.aead, respBody)
 	if err != nil {
-		return fmt.Errorf("response from VPS could not be decrypted (%v).\n  Most likely cause: AES key mismatch. tunnel_key in client_config.json must be byte-identical to server_config.json on the VPS", err)
+		return true, fmt.Errorf("response from VPS could not be decrypted (%v).\n  Most likely cause: AES key mismatch. tunnel_key in client_config.json must be byte-identical to server_config.json on the VPS", err)
 	}
 	var serverInfo *protocol.VersionInfo
 	for _, f := range rxFrames {
@@ -134,13 +162,25 @@ func (c *Client) Diagnose(ctx context.Context) error {
 		serverInfo = info
 		break
 	}
-	if serverInfo == nil {
-		return fmt.Errorf("server did not return version info — likely an outdated goose-server deployment.\n  Fix: update goose-server on the VPS")
+	// a server older than v1.6 answers without its version
+	if serverInfo != nil && serverInfo.Protocol != protocol.ProtocolVersion {
+		return false, fmt.Errorf("server protocol mismatch: server=%d client=%d.\n  Fix: update goose-server or goose-client so they match", serverInfo.Protocol, protocol.ProtocolVersion)
 	}
-	if serverInfo.Protocol != protocol.ProtocolVersion {
-		return fmt.Errorf("server protocol mismatch: server=%d client=%d.\n  Fix: update goose-server or goose-client so they match", serverInfo.Protocol, protocol.ProtocolVersion)
+	return false, nil
+}
+
+// serverRefusedBatch reports the answer of a server that could not read the
+// batch: HTTP 204. Apps Script cannot pass that on; up to v1.5 Code.gs answers
+// an empty 200 instead, and later ones an error that names the status. A server
+// that read the batch always answers with one of its own, never with nothing.
+func serverRefusedBatch(status int, body []byte) bool {
+	switch {
+	case status == http.StatusNoContent:
+		return true
+	case status == http.StatusOK && len(bytes.TrimSpace(body)) == 0:
+		return true
 	}
-	return nil
+	return bytes.Contains(body, []byte("upstream status 204"))
 }
 
 // snippet returns the first ~120 bytes of body for use in error messages,

@@ -16,6 +16,7 @@ import (
 	"net"
 
 	"github.com/kianmhz/GooseRelayVPN/internal/carrier"
+	"github.com/kianmhz/GooseRelayVPN/internal/frame"
 	"github.com/kianmhz/GooseRelayVPN/internal/socks"
 )
 
@@ -34,6 +35,7 @@ type Client struct {
 // New constructs a Client. Validation of cfg (script URLs, AES key) is
 // delegated to the underlying carrier.
 func New(cfg Config) (*Client, error) {
+	cfg.NoScriptStats = true
 	inner, err := carrier.New(cfg)
 	if err != nil {
 		return nil, err
@@ -47,10 +49,22 @@ func (c *Client) Run(ctx context.Context) error {
 }
 
 // Diagnose performs a one-shot reachability + decryption probe against the
-// first configured endpoint and returns a user-actionable error on failure.
+// first configured endpoint and returns a user-actionable error on failure. It
+// also finds out which batch format the server understands, see WireFormat.
 func (c *Client) Diagnose(ctx context.Context) error {
 	return c.inner.Diagnose(ctx)
 }
+
+// WireFormat is the batch format of the server, which changed in v1.5 and in
+// v1.6 of GooseRelayVPN; it is known once Diagnose succeeded.
+type WireFormat = frame.WireFormat
+
+// WireFormat returns the batch format the client uses.
+func (c *Client) WireFormat() WireFormat { return c.inner.WireFormat() }
+
+// SetWireFormat makes the client use the format that the Diagnose of another
+// client of the same server found. Set it before Run.
+func (c *Client) SetWireFormat(format WireFormat) { c.inner.SetWireFormat(format) }
 
 // Shutdown sends RST frames for any active sessions, best-effort, so the
 // server can release upstream connections without waiting for idle GC.

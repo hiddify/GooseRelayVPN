@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"log"
@@ -94,6 +95,10 @@ type Config struct {
 	// users should configure through the config layer to get the cap and the
 	// "why this cap" error message.
 	IdleSlotsPerBucket int
+
+	// NoScriptStats leaves out the hourly fetch of each deployment's own
+	// request count, which only the log shows and which counts as a request.
+	NoScriptStats bool
 }
 
 // waker is a broadcast notifier: Broadcast() wakes all goroutines currently
@@ -126,7 +131,10 @@ type Client struct {
 	cfg                Config
 	aead               *frame.Crypto
 	httpClients        []*http.Client // one per SNI host; round-robined per request
-	nextHTTP           atomic.Uint64  // round-robin index into httpClients
+	httpClientsMu      sync.RWMutex   // guards httpClients: Run drops the SNI hosts that do not work
+	frontedHosts       []string       // the SNI host of each of httpClients
+	frontedCaches      map[string]tls.ClientSessionCache
+	nextHTTP           atomic.Uint64 // round-robin index into httpClients
 	debugTiming        bool
 	numWorkers         int // workersPerEndpoint × len(endpoints); semaphore caps actual in-flight
 	bucketCount        int // distinct in-flight buckets; one per labeled account, plus one per unlabeled endpoint
@@ -137,6 +145,9 @@ type Client struct {
 	// embedded in every encrypted batch so the server can route downstream
 	// frames back to the correct client when several clients share one server.
 	clientID [frame.ClientIDLen]byte
+
+	// wireFormat is the batch format the server understands, see Diagnose.
+	wireFormat atomic.Uint32
 
 	// debugStarts tracks session start times when debugTiming is on so we can
 	// log time-to-first-byte once each session receives its first downstream
@@ -245,6 +256,11 @@ func New(cfg Config) (*Client, error) {
 		// an all-zero ID that would collide with every other unupgraded client.
 		return nil, fmt.Errorf("crypto/rand: %w", err)
 	}
+	// An older server reads part of the ID as the number of frames: with a zero
+	// there it takes the batch for an empty poll instead of refusing it, and
+	// Diagnose would not find out its format.
+	clientID[0] |= 1
+	clientID[frame.ClientIDLen-1] |= 1
 
 	idleSlotsPerBucket := cfg.IdleSlotsPerBucket
 	if idleSlotsPerBucket <= 0 {
@@ -277,10 +293,13 @@ func New(cfg Config) (*Client, error) {
 			numWorkers, len(endpoints), idleSlotsPerBucket)
 	}
 
+	frontedHosts, frontedCaches, frontedClients := buildFrontedClients(cfg.Fronting, pollTimeout)
 	return &Client{
 		cfg:                cfg,
 		aead:               aead,
-		httpClients:        NewFrontedClients(cfg.Fronting, pollTimeout, endpoints[0].url),
+		httpClients:        frontedClients,
+		frontedHosts:       frontedHosts,
+		frontedCaches:      frontedCaches,
 		debugTiming:        cfg.DebugTiming,
 		numWorkers:         numWorkers,
 		bucketCount:        bucketCount,
@@ -351,7 +370,7 @@ func (c *Client) Shutdown(ctx context.Context) {
 	}
 	c.mu.Unlock()
 
-	body, err := frame.EncodeBatch(c.aead, c.clientID, rsts)
+	body, err := frame.EncodeBatchAs(c.WireFormat(), c.aead, c.clientID, rsts)
 	if err != nil {
 		log.Printf("[carrier] shutdown: encode failed: %v", err)
 		return
@@ -382,6 +401,11 @@ func (c *Client) Shutdown(ctx context.Context) {
 // fixed pool thinner.
 func (c *Client) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c.warmFrontedClients(ctx)
+	}()
 	for i := 0; i < c.numWorkers; i++ {
 		wg.Add(1)
 		go func() {
@@ -398,11 +422,13 @@ func (c *Client) Run(ctx context.Context) error {
 	// Hourly fetch of each deployment's self-reported invocation count.
 	// Logged in the next [stats] line as `script=N` next to the existing
 	// client-side `today=N` so the user sees both perspectives.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		c.runScriptStatsLoop(ctx)
-	}()
+	if !c.cfg.NoScriptStats {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.runScriptStatsLoop(ctx)
+		}()
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -508,7 +534,8 @@ func (c *Client) pollOnce(ctx context.Context) bool {
 		}
 	}()
 
-	body, err := frame.EncodeBatch(c.aead, c.clientID, frames)
+	wire := c.WireFormat()
+	body, err := frame.EncodeBatchAs(wire, c.aead, c.clientID, frames)
 	if err != nil {
 		log.Printf("[carrier] failed to prepare encrypted request batch: %v", err)
 		return false
@@ -663,7 +690,7 @@ func (c *Client) pollOnce(ctx context.Context) bool {
 			return len(frames) > 0
 		}
 
-		_, rxFrames, decodeErr := frame.DecodeBatch(c.aead, respBody)
+		rxFrames, decodeErr := frame.DecodeBatchAs(wire, c.aead, respBody)
 		if decodeErr != nil {
 			c.markEndpointFailure(endpointIdx)
 			if attempt < maxAttempts {
@@ -711,6 +738,8 @@ func countFrameBytes(frameCounter, byteCounter *atomic.Uint64, frames []*frame.F
 // client has a distinct SNI host and connection pool, so successive calls
 // naturally spread requests across separate throttle buckets.
 func (c *Client) pickHTTPClient() *http.Client {
+	c.httpClientsMu.RLock()
+	defer c.httpClientsMu.RUnlock()
 	if len(c.httpClients) == 1 {
 		return c.httpClients[0]
 	}

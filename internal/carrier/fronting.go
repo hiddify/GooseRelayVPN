@@ -41,7 +41,7 @@ type FrontingConfig struct {
 	SNIHosts []string // e.g. ["www.google.com", "mail.google.com", "accounts.google.com"]
 }
 
-// NewFrontedClients returns one *http.Client per SNI host in cfg.SNIHosts.
+// buildFrontedClients returns one *http.Client per SNI host in cfg.SNIHosts.
 // Each client has an independent transport/connection-pool so requests to
 // different SNI names are genuinely separate TLS sessions, each consuming
 // its own throttle bucket.
@@ -53,7 +53,11 @@ type FrontingConfig struct {
 // edge backend (e.g. www.google.com) is not valid for another (e.g.
 // mail.google.com) because they terminate at different fronts, so a
 // shared cache produces no resumes — only same-SNI reuse helps.
-func NewFrontedClients(cfg FrontingConfig, pollTimeout time.Duration, probeURL string) []*http.Client {
+//
+// buildFrontedClients connects to nothing: an embedder constructs a client for
+// every outbound of a config, long before it runs one. Client.Run probes and
+// prewarms, see warmFrontedClients.
+func buildFrontedClients(cfg FrontingConfig, pollTimeout time.Duration) ([]string, map[string]tls.ClientSessionCache, []*http.Client) {
 	hosts := cfg.SNIHosts
 	if len(hosts) == 0 {
 		hosts = []string{"www.google.com"}
@@ -68,12 +72,23 @@ func NewFrontedClients(cfg FrontingConfig, pollTimeout time.Duration, probeURL s
 	for i, sni := range hosts {
 		clients[i] = newFrontedClient(cfg.GoogleIP, sni, pollTimeout, caches[sni])
 	}
-	hosts, clients = filterFrontedClientsByProbe(hosts, clients, probeURL)
-	// Best-effort: warm each SNI's TLS session in the background so the
-	// first real poll resumes (saves ~140 ms TLS handshake per cold conn).
-	// Zero Apps Script executions consumed; failures are silently ignored.
-	prewarmFrontedClients(cfg.GoogleIP, hosts, caches)
-	return clients
+	return hosts, caches, clients
+}
+
+// warmFrontedClients warms each SNI host's TLS session, so that the first poll
+// resumes it (saves ~140 ms), and leaves out the SNI hosts that do not work.
+func (c *Client) warmFrontedClients(ctx context.Context) {
+	prewarmFrontedClients(ctx, c.cfg.Fronting.GoogleIP, c.frontedHosts, c.frontedCaches)
+	c.httpClientsMu.RLock()
+	clients := c.httpClients
+	c.httpClientsMu.RUnlock()
+	_, clients = filterFrontedClientsByProbe(ctx, c.frontedHosts, clients, c.endpoints[0].url)
+	if ctx.Err() != nil {
+		return
+	}
+	c.httpClientsMu.Lock()
+	c.httpClients = clients
+	c.httpClientsMu.Unlock()
 }
 
 type frontedProbeResult struct {
@@ -101,12 +116,12 @@ func (r frontedProbeResult) latency() time.Duration {
 // removes only clearly bad candidates: hosts that never complete a response,
 // or successful hosts that are dramatic outliers while at least two faster
 // survivors remain. Round-robin still happens across the retained set.
-func filterFrontedClientsByProbe(hosts []string, clients []*http.Client, probeURL string) ([]string, []*http.Client) {
+func filterFrontedClientsByProbe(ctx context.Context, hosts []string, clients []*http.Client, probeURL string) ([]string, []*http.Client) {
 	if len(hosts) <= 1 || probeURL == "" {
 		return hosts, clients
 	}
 
-	results := probeFrontedClients(hosts, clients, probeURL)
+	results := probeFrontedClients(ctx, hosts, clients, probeURL)
 	keep := selectFrontedClientIndexes(results)
 	if len(keep) == 0 {
 		return hosts, clients
@@ -125,7 +140,7 @@ func filterFrontedClientsByProbe(hosts []string, clients []*http.Client, probeUR
 	return keptHosts, keptClients
 }
 
-func probeFrontedClients(hosts []string, clients []*http.Client, probeURL string) []frontedProbeResult {
+func probeFrontedClients(parent context.Context, hosts []string, clients []*http.Client, probeURL string) []frontedProbeResult {
 	const (
 		probeSamples = 2
 		probeTimeout = 8 * time.Second
@@ -137,7 +152,7 @@ func probeFrontedClients(hosts []string, clients []*http.Client, probeURL string
 		go func(index int, sniHost string, httpClient *http.Client) {
 			res := frontedProbeResult{index: index, host: sniHost, client: httpClient}
 			for sample := 0; sample < probeSamples; sample++ {
-				ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+				ctx, cancel := context.WithTimeout(parent, probeTimeout)
 				req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
 				if err != nil {
 					cancel()
@@ -300,7 +315,7 @@ func logFrontedProbeDecision(results []frontedProbeResult, keep []int) {
 // with a short deadline; the read errors out on deadline but by then the
 // crypto/tls layer has consumed the post-handshake message and stored the
 // ticket in the cache.
-func prewarmFrontedClients(googleIP string, sniHosts []string, caches map[string]tls.ClientSessionCache) {
+func prewarmFrontedClients(parent context.Context, googleIP string, sniHosts []string, caches map[string]tls.ClientSessionCache) {
 	const (
 		dialTimeout   = 3 * time.Second
 		ticketWindow  = 500 * time.Millisecond
@@ -309,7 +324,7 @@ func prewarmFrontedClients(googleIP string, sniHosts []string, caches map[string
 	dialer := &net.Dialer{Timeout: dialTimeout}
 	for _, sni := range sniHosts {
 		go func(sniHost string, cache tls.ClientSessionCache) {
-			ctx, cancel := context.WithTimeout(context.Background(), overallBudget)
+			ctx, cancel := context.WithTimeout(parent, overallBudget)
 			defer cancel()
 			addr := googleIP
 			if addr == "" {
@@ -361,7 +376,7 @@ func newFrontedClient(googleIP, sniHost string, pollTimeout time.Duration, sessi
 			// Pin TLS 1.3 floor to prevent downgrade; Go's default minimum is 1.2.
 			MinVersion: tls.VersionTLS13,
 			// Enable TLS session resumption tickets so reconnects after
-			// idle timeout (and the prewarm dial in NewFrontedClients) can
+			// idle timeout (and the prewarm dial in warmFrontedClients) can
 			// skip a full handshake round-trip.
 			ClientSessionCache: sessionCache,
 			// Pin ALPN so the resumed session matches the prewarm dial.
